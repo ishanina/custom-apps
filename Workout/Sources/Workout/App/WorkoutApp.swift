@@ -1,8 +1,26 @@
 import SwiftUI
+import AppKit
 
 @main
 struct WorkoutApp: App {
     @StateObject private var store = DataStore()
+
+    init() {
+        Self.handOffToRunningCopy()
+    }
+
+    /// Two copies (e.g. /Applications and the build folder) would both drive
+    /// the same Spotify, and one finishing a workout would pause the other's
+    /// music. If Workout is already running, bring that copy forward and quit.
+    private static func handOffToRunningCopy() {
+        guard let bundleID = Bundle.main.bundleIdentifier else { return } // `swift run`: not an app bundle
+        let me = ProcessInfo.processInfo.processIdentifier
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { $0.processIdentifier != me && !$0.isTerminated }
+        guard let existing = others.first else { return }
+        existing.activate()
+        exit(0)
+    }
 
     var body: some Scene {
         WindowGroup("Workout") {

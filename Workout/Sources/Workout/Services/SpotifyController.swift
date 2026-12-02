@@ -24,7 +24,8 @@ final class SpotifyController: ObservableObject {
     private var songsCompleted = 0
     private var songTarget = 0
     private var hasStartedPlaying = false
-    private var startAttempts = 0
+    private var scriptFailures = 0       // Spotify not yet accepting commands (cold launch, permission prompt)
+    private var playsSent = 0            // `play track` commands Spotify accepted
     private var active = false
     private var onFinished: (() -> Void)?
     private var countsSongs = true       // false = background playlist that just keeps playing
@@ -34,6 +35,12 @@ final class SpotifyController: ObservableObject {
     private var guardFocusUntil = Date.distantPast
     private var launchedByUs = false     // Spotify wasn't running before this dance step
     private var workoutWasFrontmost = false
+    private var hideCount = 0
+    private var gaveUpFocus = false      // Spotify keeps coming forward: leave it to the user
+
+    private static let maxScriptFailures = 30
+    private static let maxPlays = 3
+    private static let maxHides = 4
 
     // MARK: - Public
 
@@ -67,7 +74,10 @@ final class SpotifyController: ObservableObject {
         failed = false
         lastTrackId = nil
         hasStartedPlaying = false
-        startAttempts = 0
+        scriptFailures = 0
+        playsSent = 0
+        hideCount = 0
+        gaveUpFocus = false
         workoutWasFrontmost = NSApp.isActive
         launchedByUs = NSRunningApplication.runningApplications(withBundleIdentifier: Self.spotifyBundleId).isEmpty
         // Cold launches take a while; keep pushing Spotify back until playback has settled.
@@ -141,38 +151,57 @@ final class SpotifyController: ObservableObject {
 
     private func attemptStart(playlistURI: String, volume: Int?) {
         guard active, !hasStartedPlaying else { return }
-        startAttempts += 1
-        guard startAttempts <= 30 else {
-            statusMessage = "Couldn't control Spotify. Allow it under System Settings → Privacy & Security → Automation, or skip this step."
-            failed = true
-            return
-        }
-        if startAttempts >= 4 {
+        if scriptFailures >= 4 {
             statusMessage = "Connecting to Spotify… If macOS asks for permission to control Spotify, click OK."
         }
-        // Spotify may need a while after a cold launch before it accepts
-        // commands — and it can also silently ignore a play command while
-        // still loading. Keep re-sending until polling actually sees
-        // playback happening.
         let script = """
         tell application "Spotify"
             set shuffling to true
             \(volume.map { "set sound volume to \(max(0, min(100, $0)))" } ?? "")
-            play track "\(playlistURI)"
+            play track "\(SpotifyURLParser.playableURI(playlistURI))"
         end tell
         """
         runScript(script) { [weak self] ok in
             guard let self = self, self.active, !self.hasStartedPlaying else { return }
-            if ok {
-                self.keepSpotifyInBackground()
-                self.startPolling()
+            guard ok else {
+                // Spotify isn't accepting commands yet (still launching). Retrying
+                // is harmless: a rejected command doesn't bring Spotify forward.
+                self.scriptFailures += 1
+                if self.scriptFailures >= Self.maxScriptFailures {
+                    self.fail("Couldn't control Spotify. Allow it under System Settings → Privacy & Security → Automation, or skip this step.")
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        self.attemptStart(playlistURI: playlistURI, volume: volume)
+                    }
+                }
+                return
             }
-            // Whether or not the script succeeded, try again in a few seconds
-            // unless playback has been observed by then.
-            DispatchQueue.main.asyncAfter(deadline: .now() + (ok ? 5 : 1.5)) {
-                self.attemptStart(playlistURI: playlistURI, volume: volume)
+            self.playsSent += 1
+            self.keepSpotifyInBackground()
+            if self.pollTimer == nil { self.startPolling() }
+            // Spotify can silently ignore a play command just after a cold launch,
+            // so re-send it — but only a couple of times: each one can pull Spotify
+            // forward, and if it isn't playing by then (e.g. logged out) more
+            // attempts won't help.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                guard self.active, !self.hasStartedPlaying else { return }
+                if self.playsSent < Self.maxPlays {
+                    self.attemptStart(playlistURI: playlistURI, volume: volume)
+                } else {
+                    self.fail("Spotify isn't playing. Check that you're logged in to Spotify, then press play there — or skip this step.")
+                }
             }
         }
+    }
+
+    /// Gives up starting playback and stops keeping Spotify in the background so
+    /// the user can sort it out there. Polling continues, so if they start
+    /// playback in Spotify the step picks it up.
+    private func fail(_ message: String) {
+        statusMessage = message
+        failed = true
+        gaveUpFocus = true
+        stopFocusGuard()
     }
 
     // MARK: - Background-only Spotify
@@ -188,7 +217,7 @@ final class SpotifyController: ObservableObject {
             guard let self,
                   let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.bundleIdentifier == Self.spotifyBundleId else { return }
-            if Date() > self.guardFocusUntil {
+            if Date() > self.guardFocusUntil || self.gaveUpFocus {
                 self.stopFocusGuard() // after startup, the user switching to Spotify is deliberate
                 return
             }
@@ -207,12 +236,27 @@ final class SpotifyController: ObservableObject {
     /// Hides Spotify if we launched it (an already-open Spotify is left alone
     /// unless it jumps to the front), and keeps Workout in front.
     private func keepSpotifyInBackground() {
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: Self.spotifyBundleId).first else { return }
-        if launchedByUs || app.isActive { hide(app) }
+        guard !gaveUpFocus,
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: Self.spotifyBundleId).first else { return }
+        if app.isActive || (launchedByUs && !app.isHidden) { hide(app) }
     }
 
+    /// Hides Spotify, a bounded number of times per start. If Spotify keeps
+    /// coming back to the front it wants the user (a login screen, an error,
+    /// or the user switching to it), so stop fighting it — otherwise the two
+    /// apps flip back and forth.
     private func hide(_ spotify: NSRunningApplication) {
-        if workoutWasFrontmost && !NSApp.isActive {
+        guard !gaveUpFocus else { return }
+        guard hideCount < Self.maxHides else {
+            gaveUpFocus = true
+            stopFocusGuard()
+            if !hasStartedPlaying {
+                statusMessage = "Spotify needs your attention (are you logged in?). Start playback there, or skip this step."
+            }
+            return
+        }
+        hideCount += 1
+        if workoutWasFrontmost && !NSApp.isActive && spotify.isActive {
             NSApp.activate(ignoringOtherApps: true)
         }
         spotify.hide()
@@ -250,6 +294,8 @@ final class SpotifyController: ObservableObject {
             guard parts.count >= 3 else { return }
             if !self.hasStartedPlaying {
                 self.hasStartedPlaying = true
+                self.failed = false
+                self.statusMessage = ""
                 self.keepSpotifyInBackground()
                 self.guardFocusUntil = Date().addingTimeInterval(8) // Spotify can still pop up just after playback starts
             }
@@ -315,6 +361,27 @@ enum SpotifyURLParser {
         return t == likedSongsURI || t == "spotify:collection"
             || (t.hasPrefix("spotify:user:") && t.hasSuffix(":collection"))
             || t.contains("open.spotify.com/collection/tracks")
+    }
+
+    /// Spotify's AppleScript ignores `spotify:collection:tracks`; Liked Songs only
+    /// plays as `spotify:user:<account id>:collection`. The signed-in account id
+    /// comes from Spotify's local prefs file.
+    static func playableURI(_ uri: String) -> String {
+        guard isLikedSongs(uri), let user = signedInUser() else { return uri }
+        return "spotify:user:\(user):collection"
+    }
+
+    private static func signedInUser() -> String? {
+        let prefs = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Spotify/prefs")
+        guard let text = try? String(contentsOf: prefs, encoding: .utf8) else { return nil }
+        for key in ["autologin.canonical_username", "autologin.username"] {
+            for line in text.split(separator: "\n") where line.hasPrefix(key + "=") {
+                let value = line.dropFirst(key.count + 1).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                if !value.isEmpty { return value }
+            }
+        }
+        return nil
     }
 
     /// Accepts "https://open.spotify.com/playlist/<id>?si=..." or "spotify:playlist:<id>"
